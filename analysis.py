@@ -38,10 +38,10 @@ FIG.mkdir(parents=True, exist_ok=True)
 WEEKS = 46                      # working weeks per year
 FEE_2024, FEE_2025 = 2.0, 4.0   # Lausanne fee
 SCENARIOS = [4, 5, 6, 8, 10]    # CHF per day, 4 = 2025 baseline
-# recommended 2026 policy (Part F): two-price fee, Lausanne only. Reduced rate (= 2025 fee) for employees without a
-# realistic alternative (poor transit access, or 2+ children under 16 outside good access) or with a low income
-# (lowest income tercile per FTE); standard rate for all others, raised to RECO_STEP2 in 2027 only if the 12-month
-# review shows that the car use target is missed.
+# recommended policy (Part F): two-price fee, Lausanne only, one criterion (transit access). Reduced rate (= 2025 fee)
+# for employees living in a municipality with poor transit access; standard rate for all others: RECO_STD in 2026,
+# RECO_STEP2 in 2027 (both steps announced in advance). The additional revenue funds public transport vouchers for
+# poor access employees, whatever their commuting choice.
 RECO_STD, RECO_REDUCED, RECO_STEP2 = 6.0, 4.0, 8.0
 N_BOOT = 999
 RNG = np.random.default_rng(2026)
@@ -804,7 +804,13 @@ E["burden"] = 100 * E.spend / E.gross_income_chf
 
 
 def reduced_rate(frame):
-    """Eligibility for the reduced rate of the recommended policy (Part F)."""
+    """Eligibility for the reduced rate of the recommended policy (Part F): poor transit access only."""
+    return (frame.transit_class == "Poor").to_numpy()
+
+
+def reduced_rate_draft(frame):
+    """Eligibility in the group's earlier draft (Part F, options D and E): poor access, 2+ children under 16 outside
+    good access, or lowest income tercile."""
     return ((frame.transit_class == "Poor") | ((frame.n_children >= 2) & (frame.transit_class != "Good"))
             | (frame.income_tercile == "T1 (low)")).to_numpy()
 
@@ -860,8 +866,8 @@ save(tE1, "table_E1", table_note=(
     f"Note: Lausanne site only (N = {len(EL)} employees, 2025). Annual parking spending = fee x car days per week x "
     f"{WEEKS} weeks, as % of observed gross income (at the observed FTE). (a) mean over all employees (0 for "
     f"non-drivers); (b) mean over 2025 drivers; (c) projection under the recommended 2026 policy (Part F): CHF "
-    f"{RECO_REDUCED:.0f} (unchanged) for employees with poor transit access, with 2 or more children under 16 outside "
-    f"good access, or in the lowest income tercile, CHF {RECO_STD:.0f} for all others. Projection with extensive "
+    f"{RECO_REDUCED:.0f} (unchanged) for employees with poor transit access, CHF {RECO_STD:.0f} for all others. "
+    "Projection with extensive "
     "elasticities by transit access class x children (0-1, 2 or more) and intensive elasticities by transit access "
     "class (Lausanne, 2024 to 2025); remaining drivers weighted by their probability of still driving. Reduced rate: "
     "% of the group's employees eligible for the reduced rate. No welfare effect and no unobserved transit cost is "
@@ -911,17 +917,17 @@ for p in SCENARIOS:
 # =============================================================================
 # Part F: recommended policy compared with alternatives (policy memo, Table 1)
 # =============================================================================
-no_alt = ((drL.transit_class == "Poor") | ((drL.n_children >= 2) & (drL.transit_class != "Good"))).to_numpy()
+draft = reduced_rate_draft(drL)
 FIVE_DAYS = 5   # cars parked on an average day = car days per employee x employees / 5
 REV_2025 = (drL.car_days_per_week * FEE_2025 * WEEKS).sum()
-F_OPTIONS = {   # label: (fee shown, fee of each 2025 driver)
-    "A. Status quo": ("4", FEE_2025),
-    "B. Uniform": ("5", 5.0),
-    "C. Uniform": ("6", 6.0),
-    "D. Uniform": ("8", 8.0),
-    "E. No-alternative only": ("8 / 4", np.where(no_alt, RECO_REDUCED, RECO_STEP2)),
+F_OPTIONS = {   # label: (fee shown, fee of each 2025 driver); same rows as Table 1 of the policy memo
+    "A. Status quo, 2025": ("4", FEE_2025),
+    "B. Uniform": ("6", 6.0),
+    "C. Uniform": ("8", 8.0),
+    "D. Group draft, 2026": (f"{RECO_STD:.0f} / {RECO_REDUCED:.0f}", np.where(draft, RECO_REDUCED, RECO_STD)),
+    "E. Group draft, 2027": (f"{RECO_STEP2:.0f} / {RECO_REDUCED:.0f}", np.where(draft, RECO_REDUCED, RECO_STEP2)),
     "F. Recommended 2026": (f"{RECO_STD:.0f} / {RECO_REDUCED:.0f}", drL.fee_reco.to_numpy()),
-    "G. Step 2, 2027 if needed": (f"{RECO_STEP2:.0f} / {RECO_REDUCED:.0f}", reco_fee(drL, RECO_STEP2)),
+    "G. Recommended 2027": (f"{RECO_STEP2:.0f} / {RECO_REDUCED:.0f}", reco_fee(drL, RECO_STEP2)),
 }
 
 
@@ -943,7 +949,7 @@ def package(fee, e_ext=None):
 
 T4_obs = drL.car_days_per_week.sum() / N_LAU
 resF = {k: package(f) for k, (_, f) in F_OPTIONS.items()}
-assert np.isclose(resF["A. Status quo"]["rev"], REV_2025)
+assert np.isclose(resF["A. Status quo, 2025"]["rev"], REV_2025)
 tF1 = pd.DataFrame([{
     "Option": k, "Fee (CHF/day)": F_OPTIONS[k][0], "Car days per employee": f"{r['T']:.2f}",
     "Change (%)": "" if k.startswith("A.") else f"{r['change']:.1f}",
@@ -954,9 +960,10 @@ tF1 = pd.DataFrame([{
 save(tF1, "table_F1", table_note=(
     f"Note: Lausanne site (N = {N_LAU} employees; {len(drL)} drivers in 2025). A is observed in 2025; other options "
     "are projected from 2025 with constant elasticities (share of drivers by transit access class x children 0-1 / 2 "
-    "or more; days per driver by transit access class; Lausanne, 2024 to 2025). E: CHF 4 for poor access and for 2 or "
-    "more children outside good access, CHF 8 otherwise. F, G: CHF 4 for the same groups and the lowest income "
-    "tercile, CHF 6 (F) or 8 (G) otherwise. Car days per employee: per week, non-drivers counted as 0. Change: vs "
+    "or more; days per driver by transit access class; Lausanne, 2024 to 2025). D, E (group draft): CHF 4 for poor "
+    "access, 2 or more children outside good access and the lowest income tercile, CHF 6 (D) or 8 (E) otherwise. "
+    "F, G (recommended): CHF 4 for poor access only, CHF 6 in 2026 (F) and 8 in 2027 (G) otherwise. Car days per "
+    "employee: per week, non-drivers counted as 0. Change: vs "
     "2025. Drivers paying more: 2025 drivers whose fee rises; mean increase in annual spending if they keep driving. "
     "Burden: annual parking spending as % of observed gross income, mean over remaining drivers of the group. Extra "
     f"revenue: annual revenue (fee x car days x {WEEKS} weeks) minus 2025 revenue (CHF {chf(round(REV_2025, -3))})."))
@@ -970,9 +977,16 @@ for k, r in resF.items():
 pay = ~drL.reduced.to_numpy()
 pF = project(drL.fee_reco)
 note(f"[F] reduced rate: {EL.reduced.sum()} of {len(EL)} employees ({pct(EL.reduced.mean())} %), {(~pay).sum()} of "
-     f"{len(drL)} drivers; employees eligible only through the income criterion: "
-     f"{(reduced_rate(EL) & ~((EL.transit_class == 'Poor') | ((EL.n_children >= 2) & (EL.transit_class != 'Good'))).to_numpy()).sum()}"
-     f" ({(pay == False).sum() - no_alt.sum()} drivers)")
+     f"{len(drL)} drivers (group draft: {reduced_rate_draft(EL).sum()} employees, {draft.sum()} drivers)")
+# public transport vouchers for poor access employees, funded by the additional revenue, independent of their mode
+n_vouch = int(EL.reduced.sum())
+note(f"[F] voucher budget = additional revenue: CHF {chf(resF['F. Recommended 2026']['rev'] - REV_2025)} in 2026, "
+     f"CHF {chf(resF['G. Recommended 2027']['rev'] - REV_2025)} in 2027; per poor access employee ({n_vouch}): "
+     f"CHF {chf((resF['F. Recommended 2026']['rev'] - REV_2025) / n_vouch)} in 2026, "
+     f"CHF {chf((resF['G. Recommended 2027']['rev'] - REV_2025) / n_vouch)} in 2027")
+pG = project(reco_fee(drL, RECO_STEP2))
+note(f"[F] expected to stop driving among standard rate drivers by 2027: {(1 - pG.p_stay[pay]).sum():.0f}; good "
+     f"access car share expected 2027: {pct(pG.p_stay[(drL.transit_class == 'Good').to_numpy()].sum() / (EL.transit_class == 'Good').sum())} %")
 note(f"[F] drivers at the standard rate: {pay.sum()} (by class: "
      + ", ".join(f"{c} {(drL.transit_class[pay] == c).sum()}" for c in ORDER_T)
      + f"); by income tercile: " + ", ".join(f"{t} {(drL.income_tercile[pay] == t).sum()}"
@@ -996,7 +1010,7 @@ b_i = (pdm["log_fee"] + pdm.filter(like="T.Medium").iloc[0] * (drL.transit_class
        + pdm.filter(like="n_children)[T.2]").iloc[0] * (drL.n_children >= 2).to_numpy()
        + pdm["log_fee:income_c"] * drL.income_c.to_numpy())
 S_cell_i = np.array([cell_share.loc[(c, k), 2025] for c, k in zip(drL.transit_class, kids_group(drL))])
-for k in ["C. Uniform", "F. Recommended 2026", "G. Step 2, 2027 if needed"]:
+for k in ["B. Uniform", "F. Recommended 2026", "G. Recommended 2027"]:
     fee = np.broadcast_to(np.asarray(F_OPTIONS[k][1], dtype=float), (len(drL),))
     net = package(fee, e_ext_i[drL.index].to_numpy() * scale_net)["change"]
     pr = project(fee)
