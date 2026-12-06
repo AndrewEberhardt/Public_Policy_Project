@@ -1,11 +1,18 @@
 """Workplace parking pricing and commuting mode: reproducible analysis script.
 
 Inputs : parking_data.csv, transit_access.csv (same folder as this script).
-Outputs: output/tables/*.csv and output/tables/*.md (tables A1, B1-B3, C1-C3, D1, E1; table_A1_communes = full list
-         of the 39 municipalities, Table A1 in the report being a summary by site and class),
-         output/figures/figure_D1.pdf and .png, output/results.txt (numbers quoted in the text).
+Run    : python analysis.py   (Python 3 with pandas, numpy, statsmodels, matplotlib; about 5 seconds)
 
-Run: python analysis.py
+How to find each result of the technical report
+- Every table of the report has the same number here: output/tables/table_<number>.csv (and .md, with the note
+  printed under the table): A1, B1, B2, B3, B4, C1, C2, C3, C4, D1, D2, E1, E2, F1.
+- Figure D1: output/figures/figure_D1.pdf (and .png).
+- Every number quoted in the text of the report and of the policy memo (cleaning counts, validation statistics,
+  confidence intervals, scenario comments, policy comparison): output/results.txt, one line per result, tagged by
+  part of the report ([Cleaning], [Groups], [A], [B], [B1], [B2], [B3], [C], [C2], [C3], [D], [E], [F]); the same lines are printed
+  to the console.
+- The script follows the project guidelines: section 0 (cleaning), then Parts A to F, each opened by a banner
+  listing what it produces, and one "# --- Table X" heading per table. Every table is also printed when it is made.
 
 Rounding conventions (identical throughout the report)
 - shares and rates in %        : 1 decimal
@@ -28,6 +35,9 @@ import numpy as np
 import pandas as pd
 import statsmodels.formula.api as smf
 
+# =============================================================================
+# SETTINGS AND HELPER FUNCTIONS
+# =============================================================================
 ROOT = Path(__file__).resolve().parent
 OUT = ROOT / "output"
 TAB = OUT / "tables"
@@ -36,6 +46,7 @@ TAB.mkdir(parents=True, exist_ok=True)
 FIG.mkdir(parents=True, exist_ok=True)
 
 WEEKS = 46                      # working weeks per year
+WORKDAYS = 5                    # cars parked on an average day = car days per employee x employees / 5
 FEE_2024, FEE_2025 = 2.0, 4.0   # Lausanne fee
 SCENARIOS = [4, 5, 6, 8, 10]    # CHF per day, 4 = 2025 baseline
 # recommended policy (Part F): two-price fee, Lausanne only, one criterion (transit access). Reduced rate (= 2025 fee)
@@ -43,14 +54,32 @@ SCENARIOS = [4, 5, 6, 8, 10]    # CHF per day, 4 = 2025 baseline
 # RECO_STEP2 in 2027 (both steps announced in advance). The additional revenue funds public transport vouchers for
 # poor access employees, whatever their commuting choice.
 RECO_STD, RECO_REDUCED, RECO_STEP2 = 6.0, 4.0, 8.0
-N_BOOT = 999
+N_BOOT = 999                    # bootstrap draws (Table C3)
 RNG = np.random.default_rng(2026)
+
+
+def reduced_rate(frame):
+    """Eligibility for the reduced rate of the recommended policy (Part F): poor transit access only."""
+    return (frame.transit_class == "Poor").to_numpy()
+
+
+def reduced_rate_draft(frame):
+    """Eligibility in the group's earlier draft (Part F, options D and E): poor access, 2+ children under 16 outside
+    good access, or lowest income tercile."""
+    return ((frame.transit_class == "Poor") | ((frame.n_children >= 2) & (frame.transit_class != "Good"))
+            | (frame.income_tercile == "T1 (low)")).to_numpy()
+
+
+def reco_fee(frame, standard=RECO_STD):
+    """Daily fee of each employee under the recommended policy (standard = RECO_STD in 2026, RECO_STEP2 in step 2)."""
+    return np.where(reduced_rate(frame), RECO_REDUCED, standard).astype(float)
+
 
 LOG = []
 
 
 def note(*args):
-    """Record a result quoted in the text."""
+    """Record a number quoted in the text of the report or memo (printed and written to output/results.txt)."""
     line = " ".join(str(a) for a in args)
     LOG.append(line)
     print(line)
@@ -60,6 +89,8 @@ TABLE_NOTES = {}   # notes printed under tables (also written to the .md files)
 
 
 def save(df, name, index=False, table_note=None):
+    """Write a table to output/tables/<name>.csv and .md (with its note) and print it."""
+    print(f"\n----- {name} -----\n{df.to_string(index=index)}\n")
     df.to_csv(TAB / f"{name}.csv", index=index)
     d = df.reset_index() if index else df
     lines = ["| " + " | ".join(map(str, d.columns)) + " |", "|" + "---|" * d.shape[1]]
@@ -84,7 +115,8 @@ def stars(p):
 
 
 # =============================================================================
-# 0. Loading and cleaning
+# 0. DATA LOADING AND CLEANING
+#   Data issues: municipality labels, missing income, car days > 5; derived variables and groups
 # =============================================================================
 raw = pd.read_csv(ROOT / "parking_data.csv")
 df = raw.copy()
@@ -107,7 +139,6 @@ note(f"[Cleaning] employees changing municipality between 2024 and 2025 after ha
 inc_varies = (df.dropna(subset=["gross_income_chf"]).groupby("employee_id").gross_income_chf.nunique() > 1).sum()
 note(f"[Cleaning] employees whose observed income differs between years: {inc_varies}")
 n_missing = df.gross_income_chf.isna().sum()
-df["income_imputed"] = df.gross_income_chf.isna().astype(int)
 df["gross_income_chf"] = df.groupby("employee_id").gross_income_chf.transform(lambda s: s.fillna(s.mean()))
 still = df.gross_income_chf.isna()
 med_fte_income = (df.gross_income_chf / df.fte).median()
@@ -148,18 +179,28 @@ df["age_c"] = df.age - emp.age.mean()
 
 
 # =============================================================================
-# Part A: public transport accessibility index
+# PART A. TRANSIT ACCESSIBILITY INDEX
+#   Score from transit_access.csv (PT/car time ratio, departures 06:00-09:00, first arrival), classes,
+#   Table A1, validation paragraph
 # =============================================================================
 ta = pd.read_csv(ROOT / "transit_access.csv")
 first = ta.first_arrival.str[:2].astype(int) * 60 + ta.first_arrival.str[3:].astype(int)
-z = lambda x: (x - x.mean()) / x.std()
-W_RATIO, W_DEP, W_FIRST = 0.4, 0.4, 0.2   # weights: arrival around 08:00 = departures 06:00-09:00 > first arrival
-score = W_RATIO * z(-np.log(ta.pt_car_ratio)) + W_DEP * z(np.log(ta.departures_06_09)) + W_FIRST * z(-first)
-score = 100 * (score - score.min()) / (score.max() - score.min())   # scale 0 (worst) to 100 (best)
+
+
+def transit_index(w_ratio, w_dep, w_first):
+    """Weighted mean of z-scores rescaled 0 (worst) to 100 (best), and classes = score terciles computed separately
+    for each site (Lausanne municipalities among themselves, Sion likewise)."""
+    z = lambda x: (x - x.mean()) / x.std()
+    s = w_ratio * z(-np.log(ta.pt_car_ratio)) + w_dep * z(np.log(ta.departures_06_09)) + w_first * z(-first)
+    s = 100 * (s - s.min()) / (s.max() - s.min())
+    c = s.groupby(ta.site).transform(lambda x: pd.qcut(x, 3, labels=["Poor", "Medium", "Good"]).astype(str))
+    return s, c
+
+
+# weights: arrival around 08:00 (PT/car ratio) = departures 06:00-09:00 > first arrival
+score, cls = transit_index(0.4, 0.4, 0.2)
 assert np.allclose(score.round(1), ta.transit_score, atol=0.051), "recomputed score differs from the file"
-# classes: score terciles computed separately for each site (Lausanne municipalities among themselves, Sion likewise)
-cls = score.groupby(ta.site).transform(lambda x: pd.qcut(x, 3, labels=["Poor", "Medium", "Good"]).astype(str))
-assert (cls == ta.transit_class).all()
+assert (cls == ta.transit_class).all(), "recomputed classes differ from the file"
 for site, s in score.groupby(ta.site):
     note(f"[A] transit score tercile cut-offs, {site}: {s.quantile(1 / 3):.1f} and {s.quantile(2 / 3):.1f}")
 
@@ -172,21 +213,11 @@ ORDER_T = ["Good", "Medium", "Poor"]
 df["transit_class"] = pd.Categorical(df.transit_class, ORDER_T, ordered=True)
 
 n_emp = df[df.year == 2024].groupby("home_commune").size()
-tA1 = ta.assign(n_employes=ta.home_commune.map(n_emp))
-tA1 = tA1[["site", "home_commune", "n_employes", "pt_time_min", "car_time_min", "pt_car_ratio",
-           "departures_06_09", "first_arrival", "transit_score", "transit_class"]]
-tA1.columns = ["Site", "Municipality", "Employees", "PT time (min)", "Car time (min)", "PT/car ratio",
-               "Departures 06:00-09:00", "First arrival", "Score", "Class"]
-tA1["Score"] = tA1.Score.round(1)
-tA1["Car time (min)"] = tA1["Car time (min)"].map("{:.1f}".format)
-tA1["PT/car ratio"] = tA1["PT/car ratio"].map("{:.2f}".format)
 # municipality names with accents, for display only
 ACCENTS = {"Chavannes-pres-Renens": "Chavannes-près-Renens", "Mezieres": "Mézières", "Vetroz": "Vétroz",
            "Savieze": "Savièse", "Heremence": "Hérémence", "Evolene": "Evolène"}
-tA1["Municipality"] = tA1.Municipality.replace(ACCENTS)
-save(tA1, "table_A1_communes")   # full list of the 39 municipalities (reference; also in transit_access.csv)
 
-# Table A1 (report): compact summary by site and class, every municipality named
+# --- Table A1: summary by site and class, every municipality named (municipality-level data: transit_access.csv)
 ta_d = ta.assign(first_min=first, Municipality=ta.home_commune.replace(ACCENTS),
                  n_employes=ta.home_commune.map(n_emp))
 rows = []
@@ -203,7 +234,7 @@ for site in ["Lausanne", "Sion"]:
 tA1_summary = pd.DataFrame(rows)
 save(tA1_summary, "table_A1")
 
-# Validation: correlations with reported distance and class ordering
+# --- Validation: correlations with reported distance and class ordering
 dist_c = df[df.year == 2024].groupby(["site", "commune_key"]).distance_km.mean()
 v = ta.set_index(["site", "commune_key"]).join(dist_c)
 note(f"[A] correlation OSRM distance vs mean reported distance by municipality: "
@@ -223,29 +254,24 @@ rho = ta.set_index(["site", "commune_key"]).transit_score.rank().corr(
     d24.groupby(["site", "commune_key"]).uses_car.mean().rank())
 note(f"[A] Spearman rank correlation transit score vs 2024 car share by municipality: {rho:.2f}")
 
-
 # Validation (robustness to the weights): equal weights, and ratio-only score
-def classes_with(w_ratio, w_dep, w_first):
-    s = w_ratio * z(-np.log(ta.pt_car_ratio)) + w_dep * z(np.log(ta.departures_06_09)) + w_first * z(-first)
-    c = s.groupby(ta.site).transform(lambda x: pd.qcut(x, 3, labels=["Poor", "Medium", "Good"]).astype(str))
-    return s, c
-
-
 for label, w in [("equal weights (1/3 each)", (1 / 3, 1 / 3, 1 / 3)), ("PT/car ratio only", (1, 0, 0))]:
-    s_alt, c_alt = classes_with(*w)
+    s_alt, c_alt = transit_index(*w)
     changed = ta.home_commune[c_alt != ta.transit_class].replace(ACCENTS).tolist()
     note(f"[A] sensitivity, {label}: Spearman with the main score {s_alt.rank().corr(score.rank()):.2f}; "
          f"municipalities changing class: {len(changed)} of {len(ta)} ({', '.join(changed) or 'none'})")
 
 
 # =============================================================================
-# Part B: extensive margin (uses_car)
+# PART B. EXTENSIVE MARGIN: MODE CHOICE (uses_car)
+#   Table B1 mode shares and flows, change in pp and elasticity, Table B2 heterogeneity,
+#   Table B3 linear probability model in 4 specifications (Table B4, group effects, is built in Part C)
 # =============================================================================
 LS = df[df.site == "Lausanne"]
 SI = df[df.site == "Sion"]
 DLOGFEE = np.log(FEE_2025 / FEE_2024)
 
-# --- B1: mode shares and flows
+# --- Table B1: mode shares by site and year, gross flows
 rows = []
 for site, g in df.groupby("site"):
     for y, gy in g.groupby("year"):
@@ -277,6 +303,7 @@ note("[B1] Lausanne, 2025 mode of 2024 drivers who leave the car:",
      mw[(mw[2024] == "car") & (mw[2025] != "car")][2025].value_counts().to_dict())
 
 
+# --- Change in the car share: percentage points and elasticity
 def ext_stats(g):
     s0 = g[g.year == 2024].uses_car.mean()
     s1 = g[g.year == 2025].uses_car.mean()
@@ -289,30 +316,23 @@ note(f"[B] Lausanne: car share {pct(s0)} % -> {pct(s1)} %; {dpp:.1f} pp; extensi
 note(f"[B] Sion: car share {pct(s0S)} % -> {pct(s1S)} %; {dppS:.1f} pp")
 note(f"[B] Lausanne net of Sion: {dpp - dppS:.1f} pp")
 
-# --- B2: heterogeneity (Lausanne)
+# --- Table B2: heterogeneity (Lausanne)
 GROUPS = [("Transit access", "transit_class", ORDER_T),
           ("Income tercile (FTE)", "income_tercile", ["T1 (low)", "T2 (middle)", "T3 (high)"]),
           ("Children < 16", "children_group", ["0 children", "1 child", "2 or more children"])]
 
 
-def by_group(data, fun, extra_total=True):
-    out = []
-    if extra_total:
-        out.append(("Overall", "All", data))
-    for title, var, levels in GROUPS:
-        for lev in levels:
-            out.append((title, lev, data[data[var] == lev]))
-    return [(t, l, fun(g)) for t, l, g in out]
+def by_group(data):
+    """(dimension, group, subsample) for the whole sample and each group of Tables B2, C1 and E1."""
+    return [("Overall", "All", data)] + [(t, lev, data[data[v] == lev]) for t, v, levels in GROUPS for lev in levels]
 
 
 rows = []
-for t, l, (a, b, d_, e) in by_group(LS, ext_stats):
-    n = LS[(LS.year == 2024)] if t == "Overall" else None
-    rows.append({"Dimension": t, "Group": l, "Car share 2024 (%)": pct(a), "Car share 2025 (%)": pct(b),
-                 "Change (pp)": f"{d_:.1f}", "Extensive elasticity": f"{e:.2f}"})
+for t, l, g in by_group(LS):
+    a, b, d_, e = ext_stats(g)
+    rows.append({"Dimension": t, "Group": l, "N employees": g.employee_id.nunique(), "Car share 2024 (%)": pct(a),
+                 "Car share 2025 (%)": pct(b), "Change (pp)": f"{d_:.1f}", "Extensive elasticity": f"{e:.2f}"})
 tB2 = pd.DataFrame(rows)
-tB2.insert(2, "N employees", [len(g) // 2 for _, _, g in
-                             [("", "", LS)] + [(0, 0, LS[LS[v] == lev]) for _, v, lv in GROUPS for lev in lv]])
 save(tB2, "table_B2", table_note=(
     f"Note: Sample: Lausanne employees only (N = {LS.employee_id.nunique()}), the only site where the fee changed "
     "(CHF 2 to CHF 4); Sion's fee is unchanged, so no elasticity can be computed there, and the common 2024-2025 "
@@ -324,9 +344,14 @@ save(tB2, "table_B2", table_note=(
     f"tercile = terciles of gross income / FTE over all 1'000 employees (cut-offs CHF {chf(cuts.iloc[0])} and "
     f"CHF {chf(cuts.iloc[1])}), hence unequal group sizes in Lausanne; children = children under 16 in the "
     "household (2 = 2 or more). N employees = number of employees in the group (each observed twice)."))
+# low income employees with good transit access (argument against an income criterion, Part F)
+low_good = LS[(LS.income_tercile == "T1 (low)") & (LS.transit_class == "Good")]
+a, b, d_, _ = ext_stats(low_good)
+note(f"[B2] Lausanne, low income (T1) with good transit access (n = {low_good.employee_id.nunique()}): "
+     f"car share {pct(a)} % -> {pct(b)} % ({d_:.1f} pp)")
 
 
-# --- B3: linear probability model
+# --- Table B3: linear probability model, equation (1)
 def fit(formula, data):
     return smf.ols(formula, data=data).fit(cov_type="cluster", cov_kwds={"groups": data.employee_id})
 
@@ -395,36 +420,38 @@ def reg_table(models, extra_rows):
 
 
 mB = four_specs("uses_car", df)
-tB3 = reg_table(mB, [("Effect of doubling the fee (pp)",
-                      lambda m: f"{100 * m.params['log_fee'] * np.log(2):.1f}")])
+L2 = 100 * np.log(2)   # LPM coefficient x L2 = effect of doubling the fee, in pp
+tB3 = reg_table(mB, [("Effect of doubling the fee (pp)", lambda m: f"{L2 * m.params['log_fee']:.1f}")])
 save(tB3, "table_B3")
 for n, m in mB.items():
     b, se = m.params["log_fee"], m.bse["log_fee"]
-    note(f"[B3] {n}: coef log(fee) = {b:.3f} (se {se:.3f}); doubling = {100 * b * np.log(2):.1f} pp "
-         f"[95% CI {100 * (b - 1.96 * se) * np.log(2):.1f}; {100 * (b + 1.96 * se) * np.log(2):.1f}]")
+    note(f"[B3] {n}: coef log(fee) = {b:.3f} (se {se:.3f}); doubling = {L2 * b:.1f} pp "
+         f"[95% CI {L2 * (b - 1.96 * se):.1f}; {L2 * (b + 1.96 * se):.1f}]")
 
 
-def doubling_effect(m, terms):
-    """Effect of doubling the fee (pp) for a group = (sum of coefficients) x ln(2), with 95% CI."""
+def lincom(m, terms):
+    """Sum of coefficients (log(fee) + interactions of a group) and its clustered standard error."""
     r = np.array([float(n in terms) for n in m.params.index])
     t = m.t_test(r)
-    b, se = float(np.ravel(t.effect)[0]), float(np.ravel(t.sd)[0])
-    return f"{100 * b * np.log(2):.1f} pp [95% CI {100 * (b - 1.96 * se) * np.log(2):.1f}; " \
-           f"{100 * (b + 1.96 * se) * np.log(2):.1f}]"
+    return float(np.ravel(t.effect)[0]), float(np.ravel(t.sd)[0])
 
 
 TC = "C(transit_class, Treatment('Good'))"
-GROUP_TERMS = [("reference (Good access, 0 children, mean income)", ["log_fee"]),
-               ("medium transit access", ["log_fee", f"log_fee:{TC}[T.Medium]"]),
-               ("poor transit access", ["log_fee", f"log_fee:{TC}[T.Poor]"]),
+GROUP_TERMS = [("Reference (Good access, 0 children, mean income)", ["log_fee"]),
+               ("Medium transit access", ["log_fee", f"log_fee:{TC}[T.Medium]"]),
+               ("Poor transit access", ["log_fee", f"log_fee:{TC}[T.Poor]"]),
                ("1 child", ["log_fee", "log_fee:C(n_children)[T.1]"]),
                ("2 or more children", ["log_fee", "log_fee:C(n_children)[T.2]"])]
 for lab, terms in GROUP_TERMS:
-    note(f"[B3] (d) effect of doubling the fee, {lab}: {doubling_effect(mB['(d) + interactions'], terms)}")
+    b, se = lincom(mB["(d) + interactions"], terms)
+    note(f"[B3] (d) effect of doubling the fee, {lab}: {L2 * b:.1f} pp "
+         f"[95% CI {L2 * (b - 1.96 * se):.1f}; {L2 * (b + 1.96 * se):.1f}]")
 
 
 # =============================================================================
-# Part C: intensive margin (drivers) and decomposition
+# PART C. INTENSIVE MARGIN (car users only) AND DECOMPOSITION
+#   Table C1 days per driver by group, Table C2 log(car days) in 4 specifications, Table B4 group effects
+#   (columns d of B3 and C2), Table C4 selection of 2025 drivers, Table C3 decomposition total = ext + int
 # =============================================================================
 CU = df[df.uses_car == 1].copy()
 CU["log_days"] = np.log(CU.car_days_per_week)
@@ -437,8 +464,10 @@ def int_stats(g):
     return d0, d1, np.log(d1 / d0) / DLOGFEE, (c.year == 2024).sum(), (c.year == 2025).sum()
 
 
+# --- Table C1: days per week among car users, by group (Lausanne)
 rows = []
-for t, l, (d0, d1, e, n0, n1) in by_group(LS, int_stats):
+for t, l, g in by_group(LS):
+    d0, d1, e, n0, n1 = int_stats(g)
     rows.append({"Dimension": t, "Group": l, "Days/week 2024": f"{d0:.2f}", "Days/week 2025": f"{d1:.2f}",
                  "Intensive elasticity": f"{e:.2f}", "N drivers 2024": n0, "N drivers 2025": n1})
 tC1 = pd.DataFrame(rows)
@@ -460,6 +489,7 @@ d0S, d1S, _, _, _ = int_stats(SI)
 note(f"[C] Lausanne: days per driver {d0:.2f} -> {d1:.2f}; intensive elasticity {e_int:.2f}")
 note(f"[C] Sion: days per driver {d0S:.2f} -> {d1S:.2f}")
 
+# --- Table C2: log(car_days_per_week) among car users, equation (2), same 4 specifications as Table B3
 mC = four_specs("log_days", CU)
 # the coefficient on log(fee) is directly the intensive elasticity (both sides in logs)
 tC2 = reg_table(mC, [("Effect of doubling the fee (%)",
@@ -469,18 +499,36 @@ for n, m in mC.items():
     note(f"[C2] {n}: elasticity {m.params['log_fee']:.3f} (se {m.bse['log_fee']:.3f})")
 
 
-def group_elasticity(m, terms):
-    """Intensive elasticity for a group = sum of coefficients (log-log model), with 95% CI."""
-    r = np.array([float(n in terms) for n in m.params.index])
-    t = m.t_test(r)
-    e, se = float(np.ravel(t.effect)[0]), float(np.ravel(t.sd)[0])
-    return f"{e:.2f} [95% CI {e - 1.96 * se:.2f}; {e + 1.96 * se:.2f}]"
+for lab, terms in GROUP_TERMS:   # log-log model: the sum of coefficients is the group's intensive elasticity
+    e, se = lincom(mC["(d) + interactions"], terms)
+    note(f"[C2] (d) intensive elasticity, {lab}: {e:.2f} [95% CI {e - 1.96 * se:.2f}; {e + 1.96 * se:.2f}]")
 
-
+# --- Table B4: model-implied effect by group, column (d) of Tables B3 and C2
+rows = []
 for lab, terms in GROUP_TERMS:
-    note(f"[C2] (d) intensive elasticity, {lab}: {group_elasticity(mC['(d) + interactions'], terms)}")
+    bB, sB = lincom(mB["(d) + interactions"], terms)
+    bC, sC = lincom(mC["(d) + interactions"], terms)
+    rows.append({"Group (other characteristics at reference)": lab,
+                 "Car use: effect of doubling (pp)": f"{L2 * bB:.1f}",
+                 "Car use: 95% CI (pp)": f"{L2 * (bB - 1.96 * sB):.1f} to {L2 * (bB + 1.96 * sB):.1f}",
+                 "Days per driver: elasticity": f"{bC:.2f}",
+                 "Days per driver: 95% CI": f"{bC - 1.96 * sC:.2f} to {bC + 1.96 * sC:.2f}"})
+bI, sI = mB["(d) + interactions"].params["log_fee:income_c"], mB["(d) + interactions"].bse["log_fee:income_c"]
+cI, cIs = mC["(d) + interactions"].params["log_fee:income_c"], mC["(d) + interactions"].bse["log_fee:income_c"]
+rows.append({"Group (other characteristics at reference)": "Income + CHF 10'000 per FTE (change vs reference)",
+             "Car use: effect of doubling (pp)": f"{L2 * bI:+.1f}",
+             "Car use: 95% CI (pp)": f"{L2 * (bI - 1.96 * sI):.1f} to {L2 * (bI + 1.96 * sI):.1f}",
+             "Days per driver: elasticity": f"{cI:+.3f}",
+             "Days per driver: 95% CI": f"{cI - 1.96 * cIs:.3f} to {cI + 1.96 * cIs:.3f}"})
+tB4 = pd.DataFrame(rows)
+save(tB4, "table_B4", table_note=(
+    "Note: linear combinations of the coefficients of column (d) of Tables B3 (car use, linear probability model) "
+    "and C2 (log days per driver, car users only): log(fee) plus the relevant interaction. Effect of doubling the "
+    "fee on car use = combination x ln 2 x 100, in pp; days per driver: elasticity. Each row changes one "
+    "characteristic relative to the reference employee (Good access, 0 children, mean income per FTE). 95% CI from "
+    "standard errors clustered by employee."))
 
-# Selection: 2024 vs 2025 drivers in Lausanne, and stayers vs leavers
+# --- Table C4: selection into the car-user sample (2024 vs 2025 drivers, stayers vs leavers)
 w_ls = LS.pivot(index="employee_id", columns="year", values="uses_car")
 e24 = LS[LS.year == 2024].set_index("employee_id")
 stay = w_ls[(w_ls[2024] == 1) & (w_ls[2025] == 1)].index
@@ -512,7 +560,7 @@ sel = pd.DataFrame({"All 2024 drivers": profile(cu24.values, days25=False),
                     "Still drive in 2025 (= 2025 drivers)": profile(stay),
                     "Leave the car": profile(leave, days25=False)})
 sel.index.name = "Lausanne, characteristics in 2024"
-save(sel, "table_C_selection", index=True)
+save(sel, "table_C4", index=True)
 note("[C] selection (2024 characteristics, Lausanne):\n" + sel.to_string())
 
 # Same drivers in both years (stayers): before-after elasticity without composition change
@@ -522,10 +570,10 @@ def stayer_elast(site_df):
     return w[2024].mean(), w[2025].mean(), np.log(w[2025].mean() / w[2024].mean()) / DLOGFEE, len(w)
 
 
-s0L, s1L, e_stay, n_stay = stayer_elast(LS)
-s0S, s1S, e_stayS, n_stayS = stayer_elast(SI)
-note(f"[C] drivers in both years, Lausanne (n = {n_stay}): {s0L:.2f} -> {s1L:.2f} days, elasticity {e_stay:.2f} "
-     f"(all drivers: {e_int:.2f}); Sion (n = {n_stayS}): {s0S:.2f} -> {s1S:.2f} days")
+st0L, st1L, e_stay, n_stay = stayer_elast(LS)
+st0S, st1S, _, n_stayS = stayer_elast(SI)
+note(f"[C] drivers in both years, Lausanne (n = {n_stay}): {st0L:.2f} -> {st1L:.2f} days, elasticity {e_stay:.2f} "
+     f"(all drivers: {e_int:.2f}); Sion (n = {n_stayS}): {st0S:.2f} -> {st1S:.2f} days")
 
 # Within-person intensive elasticity (drivers in both years), employee fixed effects
 stayers = CU[CU.employee_id.isin(CU.groupby("employee_id").size().loc[lambda s: s == 2].index)]
@@ -537,7 +585,7 @@ m_drop = fit(f"log_days ~ log_fee + lausanne + post + {CTRL}", CU[CU.car_days_ra
 note(f"[C] specification (c) dropping E1001-2025 instead of capping: {m_drop.params['log_fee']:.3f}")
 
 
-# --- C3: decomposition  ln(T) = ln(S) + ln(D),  T = car days per employee
+# --- Table C3: decomposition ln(T) = ln(S) + ln(D), T = car days per employee
 def decomp(g):
     out = {}
     for y in (2024, 2025):
@@ -622,8 +670,10 @@ note(f"[C3] share of the extensive margin in the total (net of Sion): {100 * e_d
 
 
 # =============================================================================
-# Part D: 2026 scenarios (Lausanne site, 800 employees)
+# PART D. 2026 TARIFF SCENARIOS (Lausanne site, CHF 4 baseline, 5, 6, 8, 10)
+#   Table D1 forecasts, Table D2 sensitivity, Figure D1, numbers for the assumptions paragraph
 # =============================================================================
+# --- Central forecast: constant net-of-Sion elasticities (Table C3) applied to the 2025 situation at CHF 4
 N_LAU = LS.employee_id.nunique()
 S4, D4 = dL[2025][0], dL[2025][1]
 
@@ -641,6 +691,7 @@ def scenario(eps_ext, eps_int, fees=SCENARIOS):
 
 
 central = scenario(e_did[0], e_did[1])
+# alternative forecasts for the sensitivity check (Table D2 and Figure D1)
 alt_raw = scenario(e_raw[0], e_raw[1])
 lo_ext, hi_ext = ci_did[:, 0]       # sensitivity: 95% CI bounds of the extensive elasticity
 lo_int, hi_int = ci_did[:, 1]
@@ -686,6 +737,7 @@ share_poor = [(L25[L25.transit_class == "Poor"].uses_car.mean() * (p / FEE_2025)
 rev_2025_obs = (LS[LS.year == 2025].car_days_per_week.sum() * WEEKS * FEE_2025)
 assert np.isclose(central.rev.iloc[0], rev_2025_obs)
 
+# --- Table D1: forecast outcomes by daily fee
 tD1 = pd.DataFrame({
     "Fee (CHF/day)": central.fee.map(lambda p: f"{p} (2025)" if p == 4 else f"{p}"),
     "Car share (%)": central.S.map(pct),
@@ -704,23 +756,15 @@ save(tD1, "table_D1", table_note=(
     f"{WEEKS} weeks x {N_LAU} employees, in thousand CHF; at CHF 4 it equals the revenue observed in 2025. 95% CI: "
     "the bounds of the bootstrap confidence intervals of the two elasticities, combined. Above CHF 8 (a second "
     "doubling of the fee), the forecast extrapolates beyond the observed variation."))
+# --- Numbers quoted in the scenario and assumptions paragraphs
 note(f"[D] central elasticities (net of Sion): extensive {e_did[0]:.3f}, intensive {e_did[1]:.3f}")
 note("[D] central scenario:\n" + pd.DataFrame({
     "Fee (CHF)": central.fee, "Car share S (%)": central.S.map(pct),
     "Days per driver D": central.D.map(lambda v: f"{v:.2f}"),
     "Car days per employee T": central["T"].map(lambda v: f"{v:.2f}"),
     "Revenue (CHF)": central.rev.map(chf)}).to_string(index=False))
-sens = pd.DataFrame({"fee": SCENARIOS,
-                     "central S (%)": central.S.map(pct), "CI bounds S (%)": [f"{pct(l)} to {pct(h)}" for l, h in
-                                                                             zip(alt_lo.S, alt_hi.S)],
-                     "before-after S (%)": alt_raw.S.map(pct), "by transit class S (%)": by_class.S.map(pct),
-                     "linear LPM (c) S (%)": lpm.S.map(pct),
-                     "central rev (kCHF)": (central.rev / 1000).round(0).astype(int),
-                     "CI bounds rev (kCHF)": [f"{l / 1000:.0f} to {h / 1000:.0f}" for l, h in zip(alt_lo.rev, alt_hi.rev)],
-                     "before-after rev (kCHF)": (alt_raw.rev / 1000).round(0).astype(int),
-                     "by transit class rev (kCHF)": (by_class.rev / 1000).round(0).astype(int),
-                     "Poor access among drivers, by class (%)": [pct(x) for x in share_poor]})
-note("[D] sensitivity (car share S and revenue):\n" + sens.to_string(index=False))
+note("[D] poor access share of drivers, by transit class variant: "
+     + "; ".join(f"CHF {p}: {pct(x)} %" for p, x in zip(SCENARIOS, share_poor)))
 for _, r in central.iloc[1:].iterrows():
     note(f"[D] central, CHF {r.fee:g}: {r.S * N_LAU:.0f} drivers (2025: {S4 * N_LAU:.0f}), car share "
          f"{100 * (r.S - S4):+.1f} pp, car days per employee {100 * (r['T'] / central['T'].iloc[0] - 1):+.1f} %, "
@@ -731,7 +775,6 @@ note(f"[D] observed 2024 revenue, Lausanne: {chf(LS[LS.year == 2024].car_days_pe
 
 # Comparison of the fees (central scenario): marginal effect of each franc, cars parked on an average day, spread
 # between the forecast variants
-WORKDAYS = 5   # working days per week: cars parked on an average day = car days per employee x employees / 5
 drv = central.S * N_LAU
 for k in range(1, len(SCENARIOS)):
     note(f"[D] CHF {SCENARIOS[k - 1]} -> {SCENARIOS[k]}: {(drv.iloc[k - 1] - drv.iloc[k]) / (SCENARIOS[k] - SCENARIOS[k - 1]):.1f}"
@@ -744,6 +787,29 @@ spread = 100 * (variants_S.max(axis=1) - variants_S.min(axis=1))
 note("[D] spread of the car share between the six forecast variants (max - min): "
      + "; ".join(f"CHF {p}: {s:.1f} pp" for p, s in zip(SCENARIOS, spread)))
 
+# --- Table D2: sensitivity of the forecast to the elasticities used
+tD2 = pd.DataFrame({
+    "Fee (CHF/day)": [f"{p}" + (" (2025)" if p == FEE_2025 else "") for p in SCENARIOS],
+    "Central": central.S.map(pct),
+    "CI, strong response": alt_lo.S.map(pct),
+    "CI, weak response": alt_hi.S.map(pct),
+    "Before-after": alt_raw.S.map(pct),
+    "By transit class": by_class.S.map(pct),
+    "Linear model B3 (c)": variants_S["linear"].map(pct),
+    "Spread (pp)": spread.map(lambda v: f"{v:.1f}"),
+    "Drivers (central)": (central.S * N_LAU).round(0).astype(int),
+    "Cars parked per day (central)": (central["T"] * N_LAU / WORKDAYS).round(0).astype(int),
+    "Revenue, central (kCHF)": (central.rev / 1000).round(0).astype(int),
+    "Revenue, CI (kCHF)": [f"{l / 1000:.0f} to {h / 1000:.0f}" for l, h in zip(alt_lo.rev, alt_hi.rev)]})
+save(tD2, "table_D2", table_note=(
+    f"Note: Lausanne site (N = {N_LAU}). Columns 2 to 7: forecast car share (%) under six variants. Central: "
+    f"constant net-of-Sion elasticities (extensive {e_did[0]:.2f}, intensive {e_did[1]:.2f}). CI: bootstrap bounds "
+    f"of both elasticities. Before-after: Lausanne elasticities without the Sion correction ({e_raw[0]:.2f}, "
+    f"{e_raw[1]:.2f}). By transit class: before-after elasticities of each class (Tables B2, C1) applied to that "
+    "class and summed. Linear model: car share changes by coefficient (c) of Table B3 x ln(p / 4) (linear in log "
+    "fee, not constant elasticity). Spread: maximum minus minimum of the six variants. Cars parked per day = car "
+    f"days per employee x {N_LAU} / {WORKDAYS}. Revenue = fee x car days x {WEEKS} weeks."))
+
 # Sion revenue (fee kept at CHF 2, 2025 behaviour) and total revenue of the employer (Lausanne central + Sion)
 SI25 = SI[SI.year == 2025]
 rev_sion = SI25.car_days_per_week.sum() * WEEKS * SI25.parking_fee_chf.iloc[0]
@@ -753,7 +819,7 @@ note(f"[D] Sion revenue 2025 (CHF {SI25.parking_fee_chf.iloc[0]:g}, {SI25.uses_c
 note("[D] total employer revenue (Lausanne central + Sion at CHF 2): "
      + "; ".join(f"Lausanne CHF {p}: {chf(r + rev_sion)} CHF" for p, r in zip(SCENARIOS, central.rev)))
 
-# --- Figure D1: two panels (no dual axis)
+# --- Figure D1: car share and revenue by daily fee (two panels, no dual axis)
 BLUE, ORANGE, INK, MUTED = "#2a78d6", "#eb6834", "#1f1f1e", "#6b6a64"
 plt.rcParams.update({"font.size": 9, "axes.edgecolor": MUTED, "axes.labelcolor": INK,
                      "xtick.color": MUTED, "ytick.color": MUTED, "axes.spines.top": False,
@@ -796,28 +862,14 @@ plt.close(fig)
 
 
 # =============================================================================
-# Part E: incidence (annual parking spending as % of observed gross income)
+# PART E. DISTRIBUTION AND INCIDENCE (annual parking spending as % of observed gross income)
+#   Projection method for the recommended tariff, Table E1 (a) all, (b) drivers, (c) recommended tariff,
+#   Table E2 burden under each uniform scenario fee
 # =============================================================================
+# --- Projection method (used for Table E1 column c, Table E2 and Table F1)
 E = df[df.year == 2025].copy()
 E["spend"] = E.parking_fee_chf * E.car_days_per_week * WEEKS
 E["burden"] = 100 * E.spend / E.gross_income_chf
-
-
-def reduced_rate(frame):
-    """Eligibility for the reduced rate of the recommended policy (Part F): poor transit access only."""
-    return (frame.transit_class == "Poor").to_numpy()
-
-
-def reduced_rate_draft(frame):
-    """Eligibility in the group's earlier draft (Part F, options D and E): poor access, 2+ children under 16 outside
-    good access, or lowest income tercile."""
-    return ((frame.transit_class == "Poor") | ((frame.n_children >= 2) & (frame.transit_class != "Good"))
-            | (frame.income_tercile == "T1 (low)")).to_numpy()
-
-
-def reco_fee(frame, standard=RECO_STD):
-    """Daily fee of each employee under the recommended policy (standard = RECO_STD in 2026, RECO_STEP2 in step 2)."""
-    return np.where(reduced_rate(frame), RECO_REDUCED, standard).astype(float)
 
 
 # Projection at the recommended policy (Lausanne only). The fee now differs by transit access and family situation,
@@ -844,11 +896,12 @@ E["burden_reco_driver"] = np.where(E.uses_car == 1, 100 * E.fee_reco * E.car_day
 E["p_stay"] = np.where(E.uses_car == 1, ratio ** e_ext_i, 0.0)    # probability of still driving at the new fee
 E["burden_reco_all"] = np.where(E.uses_car == 1, E.burden_reco_driver * E.p_stay, 0.0)
 
+# --- Table E1: burden by group, Lausanne 2025 and recommended tariff
 EL = E[E.site == "Lausanne"]
 RECO_LABEL = f"CHF {RECO_STD:.0f} / {RECO_REDUCED:.0f}"
 COL_C_ALL, COL_C_DRV = f"(c) All, {RECO_LABEL} (%)", f"(c) Remaining drivers, {RECO_LABEL} (%)"
 rows = []
-for t, l, g in [("Overall", "All", EL)] + [(t, lev, EL[EL[v] == lev]) for t, v, lv in GROUPS for lev in lv]:
+for t, l, g in by_group(EL):
     dr = g[g.uses_car == 1]
     rows.append({"Dimension": t, "Group": l, "Employees": len(g), "Drivers 2025": len(dr),
                  "Reduced rate (%)": pct(g.reduced.mean()),
@@ -881,7 +934,7 @@ note(f"[E] maximum individual burden 2025 (Lausanne): {EL.burden.max():.2f} %; "
      f"share of drivers above 1 %: {pct((EL[EL.uses_car == 1].burden > 1).mean())} %")
 
 
-# Burden at each scenario fee (comparison of the options, Part F): same projection as column (c) of Table E1
+# same projection as column (c) of Table E1, for any fee schedule (Table E2, Part F)
 def project(p, e_ext=None):
     """Lausanne 2025 drivers at fee p (scalar or one fee per driver): probability of still driving, car days per week
     and spending if still driving, burden. e_ext: extensive elasticities per driver (default: Table E1 projection)."""
@@ -898,28 +951,41 @@ def project(p, e_ext=None):
 
 
 assert np.allclose(project(drL.fee_reco).burden, drL.burden_reco_driver)
+# --- Table E2: burden of remaining drivers under each uniform scenario fee
+rows = []
 for p in SCENARIOS:
     pr = project(p)
     w = pr.p_stay
     wavg = lambda x, m=slice(None): np.average(x[m], weights=w[m])
-    poor, t1 = pr.transit_class == "Poor", pr.income_tercile == "T1 (low)"
-    note(f"[E] CHF {p}, remaining drivers (Table E1 projection): expected {w.sum():.0f}; mean spending "
-         f"{chf(wavg(pr.spend))} CHF/year; above 1 % of income {pct(wavg(pr.burden > 1))} %, above 2 % "
-         f"{pct(wavg(pr.burden > 2))} %; maximum {pr.burden.max():.2f} %; mean burden Poor access "
-         f"{wavg(pr.burden, poor):.2f} %, low income T1 {wavg(pr.burden, t1):.2f} %")
+    poor, t1, k2 = pr.transit_class == "Poor", pr.income_tercile == "T1 (low)", pr.n_children >= 2
     tot = (w * pr.spend).sum()
-    note(f"[E] CHF {p}, by transit access: " + "; ".join(
+    rows.append({"Fee (CHF/day)": f"{p}" + (" (2025)" if p == FEE_2025 else ""),
+                 "Expected drivers": f"{w.sum():.0f}",
+                 "Mean spending (CHF/year)": chf(wavg(pr.spend)),
+                 "Drivers above 1 % of income (%)": pct(wavg(pr.burden > 1)),
+                 "Drivers above 2 % of income (%)": pct(wavg(pr.burden > 2)),
+                 "Burden, poor access (%)": f"{wavg(pr.burden, poor):.2f}",
+                 "Burden, low income T1 (%)": f"{wavg(pr.burden, t1):.2f}",
+                 "Burden, 2 or more children (%)": f"{wavg(pr.burden, k2):.2f}",
+                 "Poor access share of revenue (%)": pct((w * pr.spend)[poor].sum() / tot)})
+    note(f"[E] CHF {p}, remaining drivers: maximum burden {pr.burden.max():.2f} %; by transit access: " + "; ".join(
         f"{c} {w[pr.transit_class == c].sum():.0f} drivers (2025: {(pr.transit_class == c).sum()}), "
         f"{pct((w * pr.spend)[pr.transit_class == c].sum() / tot)} % of revenue" for c in ORDER_T))
-
+tE2 = pd.DataFrame(rows)
+save(tE2, "table_E2", table_note=(
+    f"Note: Lausanne drivers of 2025 (N = {len(drL)}) under a uniform fee, projected as column (c) of Table E1 "
+    "(extensive elasticities by transit class x children, intensive elasticities by class, Lausanne before-after); "
+    "every statistic is weighted by each driver's probability of still driving. Burden = annual parking spending as "
+    "% of observed gross income, mean over remaining drivers of the group."))
 
 
 # =============================================================================
-# Part F: recommended policy compared with alternatives (policy memo, Table 1)
+# PART F. POLICY RECOMMENDATION
+#   Table F1 options compared (= Table 1 of the memo), who pays, voucher budget, sensitivity
 # =============================================================================
 draft = reduced_rate_draft(drL)
-FIVE_DAYS = 5   # cars parked on an average day = car days per employee x employees / 5
 REV_2025 = (drL.car_days_per_week * FEE_2025 * WEEKS).sum()
+T4_obs = drL.car_days_per_week.sum() / N_LAU   # observed car days per employee, 2025
 F_OPTIONS = {   # label: (fee shown, fee of each 2025 driver); same rows as Table 1 of the policy memo
     "A. Status quo, 2025": ("4", FEE_2025),
     "B. Uniform": ("6", 6.0),
@@ -939,7 +1005,7 @@ def package(fee, e_ext=None):
     extra = pr.spend - FEE_2025 * drL.car_days_per_week * WEEKS      # change in spending if still driving
     up = (pr.fee > FEE_2025).to_numpy()
     T = (w * pr.days).sum() / N_LAU
-    return {"T": T, "change": 100 * (T / T4_obs - 1), "parked": (w * pr.days).sum() / FIVE_DAYS,
+    return {"T": T, "change": 100 * (T / T4_obs - 1), "parked": (w * pr.days).sum() / WORKDAYS,
             "drivers": w.sum(), "n_up": int(up.sum()), "extra": wavg(extra, up) if up.any() else 0.0,
             "lose500": (w * (extra > 500)).sum(), "rev": (w * pr.spend).sum(),
             "b_poor": wavg(pr.burden, pr.transit_class == "Poor"),
@@ -947,7 +1013,7 @@ def package(fee, e_ext=None):
             "b_kids": wavg(pr.burden, pr.n_children >= 2)}
 
 
-T4_obs = drL.car_days_per_week.sum() / N_LAU
+# --- Table F1: options compared
 resF = {k: package(f) for k, (_, f) in F_OPTIONS.items()}
 assert np.isclose(resF["A. Status quo, 2025"]["rev"], REV_2025)
 tF1 = pd.DataFrame([{
@@ -973,7 +1039,7 @@ for k, r in resF.items():
          f"CHF/year, drivers losing > CHF 500/year {r['lose500']:.0f}, extra revenue {chf(r['rev'] - REV_2025)} CHF; "
          f"burden poor access {r['b_poor']:.2f} %, low income {r['b_low']:.2f} %, 2+ children {r['b_kids']:.2f} %")
 
-# who pays and who is protected (recommended 2026 policy)
+# --- Who pays and who is protected (recommended 2026 policy), voucher budget
 pay = ~drL.reduced.to_numpy()
 pF = project(drL.fee_reco)
 note(f"[F] reduced rate: {EL.reduced.sum()} of {len(EL)} employees ({pct(EL.reduced.mean())} %), {(~pay).sum()} of "
@@ -989,7 +1055,7 @@ note(f"[F] expected to stop driving among standard rate drivers by 2027: {(1 - p
      f"access car share expected 2027: {pct(pG.p_stay[(drL.transit_class == 'Good').to_numpy()].sum() / (EL.transit_class == 'Good').sum())} %")
 note(f"[F] drivers at the standard rate: {pay.sum()} (by class: "
      + ", ".join(f"{c} {(drL.transit_class[pay] == c).sum()}" for c in ORDER_T)
-     + f"); by income tercile: " + ", ".join(f"{t} {(drL.income_tercile[pay] == t).sum()}"
+     + "); by income tercile: " + ", ".join(f"{t} {(drL.income_tercile[pay] == t).sum()}"
                                          for t in ["T1 (low)", "T2 (middle)", "T3 (high)"])
      + f"; mean gross income {chf(drL.gross_income_chf[pay].mean())} CHF vs {chf(drL.gross_income_chf[~pay].mean())} "
        f"CHF at the reduced rate; expected to stop driving: {(1 - pF.p_stay[pay]).sum():.0f}")
@@ -998,7 +1064,7 @@ n_good = (EL.transit_class == "Good").sum()
 note(f"[F] good access car share: 2025 {pct(good.sum() / n_good)} %, expected 2026 "
      f"{pct(pF.p_stay[good].sum() / n_good)} %")
 
-# sensitivity of the projections to the method: (i) cell elasticities scaled to the net-of-Sion response (Table C3),
+# --- Sensitivity of the projections to the method: (i) cell elasticities scaled to the net-of-Sion response (Table C3),
 # (ii) linear probability model with interactions (Table B3, column d): change in the share of drivers of the
 # employee's cell = coefficient on log(fee) for this employee x log(p / 4), converted into a probability of still
 # driving by dividing by the 2025 share of drivers of the cell
@@ -1015,91 +1081,14 @@ for k in ["B. Uniform", "F. Recommended 2026", "G. Recommended 2027"]:
     net = package(fee, e_ext_i[drL.index].to_numpy() * scale_net)["change"]
     pr = project(fee)
     stay_lpm = np.clip(1 + b_i * np.log(fee / FEE_2025) / S_cell_i, 0, 1)
-    lpm = 100 * ((stay_lpm * pr.days).sum() / N_LAU / T4_obs - 1)
+    lpm_change = 100 * ((stay_lpm * pr.days).sum() / N_LAU / T4_obs - 1)
     note(f"[F] sensitivity, {k}: change in car days per employee {resF[k]['change']:.1f} % (main), "
-         f"{net:.1f} % (net of Sion), {lpm:.1f} % (linear probability model, Table B3 d)")
+         f"{net:.1f} % (net of Sion), {lpm_change:.1f} % (linear probability model, Table B3 d)")
+
+
 
 # =============================================================================
-# Additional report tables: B4 (model-implied group effects), D2 (forecast sensitivity), E2 (burden by uniform fee)
+# SAVE THE NUMBERS QUOTED IN THE TEXT
 # =============================================================================
-def lincom(m, terms):
-    """Sum of coefficients and its clustered standard error."""
-    r = np.array([float(n in terms) for n in m.params.index])
-    t = m.t_test(r)
-    return float(np.ravel(t.effect)[0]), float(np.ravel(t.sd)[0])
-
-
-GROUP_LABELS = ["Reference (Good access, 0 children, mean income)", "Medium transit access", "Poor transit access",
-                "1 child", "2 or more children"]
-rows = []
-for lab, (_, terms) in zip(GROUP_LABELS, GROUP_TERMS):
-    bB, sB = lincom(mB["(d) + interactions"], terms)
-    bC, sC = lincom(mC["(d) + interactions"], terms)
-    k = 100 * np.log(2)
-    rows.append({"Group (other characteristics at reference)": lab,
-                 "Car use: effect of doubling (pp)": f"{k * bB:.1f}",
-                 "Car use: 95% CI (pp)": f"{k * (bB - 1.96 * sB):.1f} to {k * (bB + 1.96 * sB):.1f}",
-                 "Days per driver: elasticity": f"{bC:.2f}",
-                 "Days per driver: 95% CI": f"{bC - 1.96 * sC:.2f} to {bC + 1.96 * sC:.2f}"})
-bI, sI = mB["(d) + interactions"].params["log_fee:income_c"], mB["(d) + interactions"].bse["log_fee:income_c"]
-cI, cIs = mC["(d) + interactions"].params["log_fee:income_c"], mC["(d) + interactions"].bse["log_fee:income_c"]
-rows.append({"Group (other characteristics at reference)": "Income + CHF 10'000 per FTE (change vs reference)",
-             "Car use: effect of doubling (pp)": f"{100 * np.log(2) * bI:+.1f}",
-             "Car use: 95% CI (pp)": f"{100 * np.log(2) * (bI - 1.96 * sI):.1f} to {100 * np.log(2) * (bI + 1.96 * sI):.1f}",
-             "Days per driver: elasticity": f"{cI:+.3f}",
-             "Days per driver: 95% CI": f"{cI - 1.96 * cIs:.3f} to {cI + 1.96 * cIs:.3f}"})
-tB4 = pd.DataFrame(rows)
-save(tB4, "table_B4", table_note=(
-    "Note: linear combinations of the coefficients of column (d) of Tables B3 (car use, linear probability model) "
-    "and C2 (log days per driver, car users only): log(fee) plus the relevant interaction. Effect of doubling the "
-    "fee on car use = combination x ln 2 x 100, in pp; days per driver: elasticity. Each row changes one "
-    "characteristic relative to the reference employee (Good access, 0 children, mean income per FTE). 95% CI from "
-    "standard errors clustered by employee."))
-
-tD2 = pd.DataFrame({
-    "Fee (CHF/day)": [f"{p}" + (" (2025)" if p == FEE_2025 else "") for p in SCENARIOS],
-    "Central": central.S.map(pct),
-    "CI, strong response": alt_lo.S.map(pct),
-    "CI, weak response": alt_hi.S.map(pct),
-    "Before-after": alt_raw.S.map(pct),
-    "By transit class": by_class.S.map(pct),
-    "Linear model B3 (c)": variants_S["linear"].map(pct),
-    "Spread (pp)": spread.map(lambda v: f"{v:.1f}"),
-    "Drivers (central)": (central.S * N_LAU).round(0).astype(int),
-    "Cars parked per day (central)": (central["T"] * N_LAU / WORKDAYS).round(0).astype(int),
-    "Revenue, central (kCHF)": (central.rev / 1000).round(0).astype(int),
-    "Revenue, CI (kCHF)": [f"{l / 1000:.0f} to {h / 1000:.0f}" for l, h in zip(alt_lo.rev, alt_hi.rev)]})
-save(tD2, "table_D2", table_note=(
-    f"Note: Lausanne site (N = {N_LAU}). Columns 2 to 7: forecast car share (%) under six variants. Central: "
-    f"constant net-of-Sion elasticities (extensive {e_did[0]:.2f}, intensive {e_did[1]:.2f}). CI: bootstrap bounds "
-    f"of both elasticities. Before-after: Lausanne elasticities without the Sion correction ({e_raw[0]:.2f}, "
-    f"{e_raw[1]:.2f}). By transit class: before-after elasticities of each class (Tables B2, C1) applied to that "
-    "class and summed. Linear model: car share changes by coefficient (c) of Table B3 x ln(p / 4) (linear in log "
-    "fee, not constant elasticity). Spread: maximum minus minimum of the six variants. Cars parked per day = car "
-    f"days per employee x {N_LAU} / {WORKDAYS}. Revenue = fee x car days x {WEEKS} weeks."))
-
-rows = []
-for p in SCENARIOS:
-    pr = project(p)
-    w = pr.p_stay
-    wavg = lambda x, m=slice(None): np.average(x[m], weights=w[m])
-    poor, t1, k2 = pr.transit_class == "Poor", pr.income_tercile == "T1 (low)", pr.n_children >= 2
-    tot = (w * pr.spend).sum()
-    rows.append({"Fee (CHF/day)": f"{p}" + (" (2025)" if p == FEE_2025 else ""),
-                 "Expected drivers": f"{w.sum():.0f}",
-                 "Mean spending (CHF/year)": chf(wavg(pr.spend)),
-                 "Drivers above 1 % of income (%)": pct(wavg(pr.burden > 1)),
-                 "Drivers above 2 % of income (%)": pct(wavg(pr.burden > 2)),
-                 "Burden, poor access (%)": f"{wavg(pr.burden, poor):.2f}",
-                 "Burden, low income T1 (%)": f"{wavg(pr.burden, t1):.2f}",
-                 "Burden, 2 or more children (%)": f"{wavg(pr.burden, k2):.2f}",
-                 "Poor access share of revenue (%)": pct((w * pr.spend)[poor].sum() / tot)})
-tE2 = pd.DataFrame(rows)
-save(tE2, "table_E2", table_note=(
-    f"Note: Lausanne drivers of 2025 (N = {len(drL)}) under a uniform fee, projected as column (c) of Table E1 "
-    "(extensive elasticities by transit class x children, intensive elasticities by class, Lausanne before-after); "
-    "every statistic is weighted by each driver's probability of still driving. Burden = annual parking spending as "
-    "% of observed gross income, mean over remaining drivers of the group."))
-
 (OUT / "results.txt").write_text("\n".join(LOG) + "\n")
 print(f"\nTables written to {TAB}, figure to {FIG}")
