@@ -1088,6 +1088,77 @@ for k in ["B. Uniform", "F. Recommended 2026", "G. Recommended 2027"]:
 
 
 # =============================================================================
+# PART F (FINAL). FIGURES QUOTED IN THE POLICY MEMO
+# Final recommendation agreed by the group: CHF 4 for poor transit access, CHF 6 for all others in 2026; CHF 8 for
+# the standard rate in 2027 only if the October 2026 review shows that drivers with an alternative responded. The
+# existing projections (package, F_OPTIONS) are reused unchanged; this section only selects and labels them.
+# =============================================================================
+MEMO_ROWS = {   # memo label: option of F_OPTIONS
+    "2025 (observed)": "A. Status quo, 2025",
+    "Single fee 6": "B. Uniform",
+    "Single fee 8": "C. Uniform",
+    "Wider reduced fee (low income, 2+ children outside good access)": "D. Group draft, 2026",
+    "Recommended, 2026": "F. Recommended 2026",
+    "Possible next step, 2027": "G. Recommended 2027",
+}
+tF2 = pd.DataFrame([{
+    "Option": lab, "Fee (CHF/day)": F_OPTIONS[k][0], "Car days per employee": f"{resF[k]['T']:.2f}",
+    "Change (%)": "" if k.startswith("A.") else f"{resF[k]['change']:.1f}",
+    "Cars per day": f"{resF[k]['parked']:.0f}", "Drivers paying more": f"{resF[k]['n_up']}",
+    "Mean increase (CHF/year)": "" if resF[k]["n_up"] == 0 else chf(resF[k]["extra"]),
+    "Burden, poor access (%)": f"{resF[k]['b_poor']:.2f}",
+    "Extra revenue (CHF/year)": "" if k.startswith("A.") else chf(round(resF[k]["rev"] - REV_2025, -3)),
+} for lab, k in MEMO_ROWS.items()])
+save(tF2, "table_F2", table_note=(
+    "Note: Table 1 of the policy memo, Lausanne site (800 employees, 351 drivers in 2025); same projections as "
+    "Table F1. 6 / 4 and 8 / 4: CHF 4 for poor transit access, CHF 6 or 8 otherwise. Wider reduced fee: CHF 4 also "
+    "for the lowest income tercile and for parents of 2 or more children outside good access. Cars per day: car "
+    f"days divided by {WORKDAYS} working days. Burden: parking spending as % of gross income, mean over remaining "
+    "drivers with poor access. Extra revenue: minus the 2025 revenue (CHF " + chf(REV_2025) + ")."))
+
+# --- Voucher: largest round amount (multiple of CHF 50) that the 2026 extra revenue covers for every eligible driver
+rev_2026 = resF["F. Recommended 2026"]["rev"] - REV_2025
+n_elig = int((drL.transit_class == "Poor").sum())
+VOUCHER = 50 * np.floor(rev_2026 / n_elig / 50)
+note(f"[F final] voucher: extra revenue 2026 CHF {chf(rev_2026)} / {n_elig} eligible poor access drivers = "
+     f"CHF {chf(rev_2026 / n_elig)} each, rounded down to CHF {chf(VOUCHER)}; cost if all switch "
+     f"CHF {chf(VOUCHER * n_elig)}")
+
+# --- Poor access drivers who left the car in 2025 (Lausanne)
+wP = LS[LS.transit_class == "Poor"].pivot_table(index="employee_id", columns="year", values="uses_car")
+note(f"[F final] poor access: {int(((wP[2024] == 1) & (wP[2025] == 0)).sum())} of {int(wP[2024].sum())} "
+     "2024 drivers left the car in 2025")
+
+# --- Families with 2 or more children and medium access: response in 2025 and burden under the recommendation
+wK = LS[(LS.n_children >= 2) & (LS.transit_class == "Medium")].pivot_table(
+    index="employee_id", columns="year", values="uses_car")
+famK = ((drL.n_children >= 2) & (drL.transit_class == "Medium")).to_numpy()
+p26, p25 = project(drL.fee_reco.to_numpy()), project(np.full(len(drL), FEE_2025))
+note(f"[F final] 2+ children and medium access: {len(wK)} employees, drivers {int(wK[2024].sum())} (2024) -> "
+     f"{int(wK[2025].sum())} (2025); burden of their drivers {p25.burden[famK].mean():.2f} % (2025) -> "
+     f"{np.average(p26.burden[famK], weights=p26.p_stay[famK]):.2f} % (2026 recommended)")
+
+# --- Car share of parents of one child, 2024 -> 2025, by transit access (Lausanne)
+one = LS[LS.n_children == 1].groupby(["transit_class", "year"]).uses_car.mean().unstack()
+note("[F final] parents of one child, change in car share (pp): " + ", ".join(
+    f"{c} {100 * (one.loc[c, 2025] - one.loc[c, 2024]):.1f}" for c in ["Good", "Medium", "Poor"]))
+
+# --- Reduced fees for all families (sensitivity quoted in the memo)
+for lab, fam in [("all families at CHF 4", drL.n_children >= 1), ("all families at CHF 5", drL.n_children >= 1)]:
+    red = 4.0 if "CHF 4" in lab else 5.0
+    fee = np.where(drL.transit_class == "Poor", FEE_2025, np.where(fam, red, RECO_STD))
+    note(f"[F final] {lab} (poor access at CHF 4, others CHF 6): change in car days per employee "
+         f"{package(fee)['change']:.1f} %; employees at a reduced fee "
+         f"{int(((EL.transit_class == 'Poor') | (EL.n_children >= 1)).sum())} of {len(EL)}")
+
+# --- Decision rule for 2027: car share of good access employees below 26 %
+n_good_emp = int((EL.transit_class == "Good").sum())
+note(f"[F final] decision rule: 26 % of {n_good_emp} good access employees = {0.26 * n_good_emp:.0f} drivers "
+     f"(2025: {int(((drL.transit_class == 'Good')).sum())}; expected 2026: "
+     f"{p26.p_stay[(drL.transit_class == 'Good').to_numpy()].sum():.0f})")
+
+
+# =============================================================================
 # SAVE THE NUMBERS QUOTED IN THE TEXT
 # =============================================================================
 (OUT / "results.txt").write_text("\n".join(LOG) + "\n")
