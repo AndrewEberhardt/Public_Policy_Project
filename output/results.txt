@@ -126,3 +126,10 @@ Children (mean)                               0.89                              
 [F] sensitivity, B. Uniform: change in car days per employee -11.3 % (main), -13.1 % (net of Sion), -16.6 % (linear probability model, Table B3 d)
 [F] sensitivity, F. Recommended 2026: change in car days per employee -10.2 % (main), -11.9 % (net of Sion), -12.2 % (linear probability model, Table B3 d)
 [F] sensitivity, G. Recommended 2027: change in car days per employee -16.1 % (main), -18.5 % (net of Sion), -20.3 % (linear probability model, Table B3 d)
+[F final] voucher: extra revenue 2026 CHF 36'666 / 115 eligible poor access drivers = CHF 319 each, rounded down to CHF 300; cost if all switch CHF 34'500
+[F final] poor access: 2 of 117 2024 drivers left the car in 2025
+[F final] 2+ children and medium access: 80 employees, drivers 46 (2024) -> 46 (2025); burden of their drivers 0.82 % (2025) -> 1.19 % (2026 recommended)
+[F final] parents of one child, change in car share (pp): Good -19.1, Medium -15.8, Poor 0.0
+[F final] all families at CHF 4 (poor access at CHF 4, others CHF 6): change in car days per employee -4.5 %; employees at a reduced fee 444 of 800
+[F final] all families at CHF 5 (poor access at CHF 4, others CHF 6): change in car days per employee -7.8 %; employees at a reduced fee 444 of 800
+[F final] decision rule: 26 % of 426 good access employees = 111 drivers (2025: 123; expected 2026: 101)
