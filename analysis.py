@@ -1013,26 +1013,9 @@ def package(fee, e_ext=None):
             "b_kids": wavg(pr.burden, pr.n_children >= 2)}
 
 
-# --- Table F1: options compared
+# --- Options compared (projections reused in table_F1, Table 1 of the policy memo)
 resF = {k: package(f) for k, (_, f) in F_OPTIONS.items()}
 assert np.isclose(resF["A. Status quo, 2025"]["rev"], REV_2025)
-tF1 = pd.DataFrame([{
-    "Option": k, "Fee (CHF/day)": F_OPTIONS[k][0], "Car days per employee": f"{r['T']:.2f}",
-    "Change (%)": "" if k.startswith("A.") else f"{r['change']:.1f}",
-    "Drivers paying more": f"{r['n_up']}", "Mean increase (CHF/year)": "" if r["n_up"] == 0 else chf(r["extra"]),
-    "Burden, poor access (%)": f"{r['b_poor']:.2f}", "Burden, low income (%)": f"{r['b_low']:.2f}",
-    "Extra revenue (CHF/year)": "" if k.startswith("A.") else chf(round(r["rev"] - REV_2025, -3)),
-} for k, r in resF.items()])
-save(tF1, "table_F1", table_note=(
-    f"Note: Lausanne site (N = {N_LAU} employees; {len(drL)} drivers in 2025). A is observed in 2025; other options "
-    "are projected from 2025 with constant elasticities (share of drivers by transit access class x children 0-1 / 2 "
-    "or more; days per driver by transit access class; Lausanne, 2024 to 2025). D, E (group draft): CHF 4 for poor "
-    "access, 2 or more children outside good access and the lowest income tercile, CHF 6 (D) or 8 (E) otherwise. "
-    "F, G (recommended): CHF 4 for poor access only, CHF 6 in 2026 (F) and 8 in 2027 (G) otherwise. Car days per "
-    "employee: per week, non-drivers counted as 0. Change: vs "
-    "2025. Drivers paying more: 2025 drivers whose fee rises; mean increase in annual spending if they keep driving. "
-    "Burden: annual parking spending as % of observed gross income, mean over remaining drivers of the group. Extra "
-    f"revenue: annual revenue (fee x car days x {WEEKS} weeks) minus 2025 revenue (CHF {chf(round(REV_2025, -3))})."))
 for k, r in resF.items():
     note(f"[F] {k}: car days per employee {r['T']:.2f} ({r['change']:.1f} %), cars parked per day {r['parked']:.0f}, "
          f"expected drivers {r['drivers']:.0f}, drivers paying more {r['n_up']}, mean increase {chf(r['extra'])} "
@@ -1101,7 +1084,7 @@ MEMO_ROWS = {   # memo label: option of F_OPTIONS
     "Recommended, 2026": "F. Recommended 2026",
     "Possible next step, 2027": "G. Recommended 2027",
 }
-tF2 = pd.DataFrame([{
+tF1 = pd.DataFrame([{
     "Option": lab, "Fee (CHF/day)": F_OPTIONS[k][0], "Car days per employee": f"{resF[k]['T']:.2f}",
     "Change (%)": "" if k.startswith("A.") else f"{resF[k]['change']:.1f}",
     "Cars per day": f"{resF[k]['parked']:.0f}", "Drivers paying more": f"{resF[k]['n_up']}",
@@ -1109,9 +1092,9 @@ tF2 = pd.DataFrame([{
     "Burden, poor access (%)": f"{resF[k]['b_poor']:.2f}",
     "Extra revenue (CHF/year)": "" if k.startswith("A.") else chf(round(resF[k]["rev"] - REV_2025, -3)),
 } for lab, k in MEMO_ROWS.items()])
-save(tF2, "table_F2", table_note=(
-    "Note: Table 1 of the policy memo, Lausanne site (800 employees, 351 drivers in 2025); same projections as "
-    "Table F1. 6 / 4 and 8 / 4: CHF 4 for poor transit access, CHF 6 or 8 otherwise. Wider reduced fee: CHF 4 also "
+save(tF1, "table_F1", table_note=(
+    "Note: Table 1 of the policy memo, Lausanne site (800 employees, 351 drivers in 2025). "
+    "6 / 4 and 8 / 4: CHF 4 for poor transit access, CHF 6 or 8 otherwise. Wider reduced fee: CHF 4 also "
     "for the lowest income tercile and for parents of 2 or more children outside good access. Cars per day: car "
     f"days divided by {WORKDAYS} working days. Burden: parking spending as % of gross income, mean over remaining "
     "drivers with poor access. Extra revenue: minus the 2025 revenue (CHF " + chf(REV_2025) + ")."))
