@@ -1140,6 +1140,13 @@ note(f"[F final] decision rule: 26 % of {n_good_emp} good access employees = {0.
      f"(2025: {int(((drL.transit_class == 'Good')).sum())}; expected 2026: "
      f"{p26.p_stay[(drL.transit_class == 'Good').to_numpy()].sum():.0f})")
 
+# --- Low income drivers with an alternative (Good or Medium access): the 35 Poor access low income drivers keep CHF 4
+low_alt = ((drL.income_tercile == "T1 (low)") & (drL.transit_class != "Poor")).to_numpy()
+note(f"[F final] low income drivers with good or medium access ({low_alt.sum()} of "
+     f"{int((drL.income_tercile == 'T1 (low)').sum())} low income drivers; Poor access excluded): burden "
+     f"{drL.burden[low_alt].mean():.2f} % (2025) -> "
+     f"{np.average(p26.burden[low_alt], weights=p26.p_stay[low_alt]):.2f} % (2026 recommended)")
+
 
 # =============================================================================
 # SAVE THE NUMBERS QUOTED IN THE TEXT
