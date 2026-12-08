@@ -133,3 +133,4 @@ Children (mean)                               0.89                              
 [F final] all families at CHF 4 (poor access at CHF 4, others CHF 6): change in car days per employee -4.5 %; employees at a reduced fee 444 of 800
 [F final] all families at CHF 5 (poor access at CHF 4, others CHF 6): change in car days per employee -7.8 %; employees at a reduced fee 444 of 800
 [F final] decision rule: 26 % of 426 good access employees = 111 drivers (2025: 123; expected 2026: 101)
+[F final] low income drivers with good or medium access (59 of 94 low income drivers; Poor access excluded): burden 0.86 % (2025) -> 1.27 % (2026 recommended)
